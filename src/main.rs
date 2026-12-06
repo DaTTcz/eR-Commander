@@ -2333,8 +2333,46 @@ fn open_with_system_app(path: &Path) -> std::io::Result<()> {
     } else if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(path).spawn().map(|_| ())
     } else {
+        // Spustitelné programy (AppImage, binárky) spustíme sami. Přes
+        // xdg-open je KDE (KIO) odmítá: "For security reasons, launching
+        // executables is not allowed in this context."
+        if linux_is_program(path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(path) {
+                    let mode = meta.permissions().mode();
+                    if mode & 0o111 == 0 {
+                        // Stažená AppImage obvykle nemá právo spuštění -
+                        // jinak nespouštíme nic, co ho nemá.
+                        let is_appimage = path.extension()
+                            .map_or(false, |e| e.eq_ignore_ascii_case("appimage"));
+                        if !is_appimage {
+                            return std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ());
+                        }
+                        let mut perms = meta.permissions();
+                        perms.set_mode(mode | 0o100);
+                        fs::set_permissions(path, perms)?;
+                    }
+                }
+            }
+            let mut cmd = std::process::Command::new(path);
+            if let Some(dir) = path.parent() { cmd.current_dir(dir); }
+            return cmd.spawn().map(|_| ());
+        }
         std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ())
     }
+}
+
+/// Je soubor spustitelný program (ELF binárka, AppImage)? Pozná se podle
+/// začátku souboru (\x7fELF) - ne podle práva spuštění, to mají na
+/// síťových discích (CIFS) často všechny soubory včetně PDF.
+fn linux_is_program(path: &Path) -> bool {
+    use std::io::Read;
+    if !path.is_file() { return false; }
+    let mut magic = [0u8; 4];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok()
+        && &magic == b"\x7fELF"
 }
 
 /// Vrátí jména těch souborů/adresářů, které by v cílovém adresáři přepsaly
@@ -6373,7 +6411,10 @@ impl FileManagerApp {
         if enter {
             match self.active_panel_mut().activate_cursor() {
                 Some(CursorAction::OpenExternal(path)) => {
-                    let _ = open_with_system_app(&path);
+                    if let Err(e) = open_with_system_app(&path) {
+                        self.op_status = Some(StatusMsg::Error(format!(
+                            "Nepodařilo se otevřít {}: {}", path.display(), e)));
+                    }
                 }
                 Some(CursorAction::MountNetworkShare { protocol, server, share }) => {
                     self.start_browse_mount(protocol, server, share);
